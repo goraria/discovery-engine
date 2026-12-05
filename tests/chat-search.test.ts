@@ -1,5 +1,6 @@
 import { Context } from "hono"
-import type { Binding, Session } from "@/utils/interface"
+import type { Binding } from "@/modules/utils/interface"
+import type { Session } from "@/utils/interface"
 import { beforeEach, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock("@/database", () => ({ pool: { query: state.query } }));

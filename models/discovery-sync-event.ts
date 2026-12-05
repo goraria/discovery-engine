@@ -1,128 +1,101 @@
-import { pool } from "@/database";
-import { rawUpsertDocument } from "@/models/search-document";
+import { and, countDistinct, eq, gte, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { database } from "@/database";
+import {
+  discoveryEventsTable as events, discoverySyncEventsTable as sync, discoverySyncCursorsTable as cursors,
+  searchIndexesTable as indexes, trendingQueriesTable as trending,
+} from "@/database/schema";
+import { rawDeleteDocument, rawUpsertDocument, type DocumentInput } from "@/models/search-document";
 import type { SyncEventInput } from "@/schemas/sync";
 import type { Application } from "@/utils/constant";
 
-export async function rawIngestDocuments(
-  events: SyncEventInput[],
-  application: Application,
-) {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
+export async function rawIngestDocuments(events: SyncEventInput[], application: Application) {
+  return database.transaction(async (tx) => {
     for (const event of events) {
-      const result = await client.query(
-        `INSERT INTO discovery_sync_event (application,event_id,resource_type,resource_id,revision,operation,document)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (application,event_id) DO UPDATE SET event_id=EXCLUDED.event_id
-        WHERE discovery_sync_event.resource_type=EXCLUDED.resource_type AND discovery_sync_event.resource_id=EXCLUDED.resource_id
-        AND discovery_sync_event.revision=EXCLUDED.revision AND discovery_sync_event.operation=EXCLUDED.operation AND discovery_sync_event.document=EXCLUDED.document RETURNING event_id`,
-        [
-          application,
-          event.id,
-          event.resourceType,
-          event.resourceId,
-          event.revision,
-          event.operation,
-          JSON.stringify(event.document ?? {}),
-        ],
-      );
-      if (!result.rowCount) throw new Error("sync_idempotency_conflict");
+      const document = event.document ?? {};
+      const [accepted] = await tx.insert(sync).values({
+        application, eventId: event.id, resourceType: event.resourceType, resourceId: event.resourceId,
+        revision: event.revision, operation: event.operation, document,
+      }).onConflictDoUpdate({
+        target: [sync.application, sync.eventId], set: { eventId: event.id },
+        setWhere: and(
+          eq(sync.resourceType, event.resourceType), eq(sync.resourceId, event.resourceId),
+          eq(sync.revision, event.revision), eq(sync.operation, event.operation),
+          eq(sync.document, sql`${JSON.stringify(document)}::jsonb`),
+        ),
+      }).returning({ id: sync.eventId });
+      if (!accepted) throw new Error("sync_idempotency_conflict");
     }
-    await client.query("COMMIT");
     return { accepted: events.length };
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 export async function rawSyncNextDocument() {
-  const client = await pool.connect();
-  let eventId: string | undefined;
-  let eventApplication: string | undefined;
+  let eventKey: { id: string; application: string } | undefined;
   try {
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      "SELECT * FROM discovery_sync_event WHERE status='pending' AND scheduled_at<=now() ORDER BY scheduled_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1",
-    );
-    const event = rows[0];
-    if (!event) {
-      await client.query("COMMIT");
-      return { processed: 0 };
-    }
-    eventId = event.event_id;
-    eventApplication = event.application;
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-      JSON.stringify([
-        event.application,
-        event.resource_type,
-        event.resource_id,
-      ]),
-    ]);
-    const cursor = await client.query(
-      "SELECT revision FROM discovery_sync_cursor WHERE application=$1 AND resource_type=$2 AND resource_id=$3",
-      [event.application, event.resource_type, event.resource_id],
-    );
-    if (BigInt(cursor.rows[0]?.revision ?? 0) < BigInt(event.revision)) {
-      if (event.operation === "upsert")
-        await rawUpsertDocument(
-          event.application,
-          event.resource_type,
-          event.resource_id,
-          event.document,
-          client,
-        );
-      else
-        await client.query(
-          `UPDATE search_document d SET deleted_at=now(),updated_at=now() FROM search_index i
-        WHERE i.id=d.index_id AND i.application=$1 AND i.resource_type=$2 AND d.resource_id=$3`,
-          [event.application, event.resource_type, event.resource_id],
-        );
-      await client.query(
-        `INSERT INTO discovery_sync_cursor (application,resource_type,resource_id,revision) VALUES ($1,$2,$3,$4)
-        ON CONFLICT (application,resource_type,resource_id) DO UPDATE SET revision=EXCLUDED.revision`,
-        [
-          event.application,
-          event.resource_type,
-          event.resource_id,
-          event.revision,
-        ],
-      );
-    }
-    await client.query(
-      "UPDATE discovery_sync_event SET status='completed',completed_at=now() WHERE application=$1 AND event_id=$2",
-      [event.application, event.event_id],
-    );
-    await client.query("COMMIT");
-    return { processed: 1 };
+    return await database.transaction(async (tx) => {
+      const [event] = await tx.select().from(sync)
+        .where(and(eq(sync.status, "pending"), lte(sync.scheduledAt, sql`now()`)))
+        .orderBy(sync.scheduledAt, sync.eventId).limit(1).for("update", { skipLocked: true });
+      if (!event) return { processed: 0 };
+      eventKey = { id: event.eventId, application: event.application };
+      const { application, resourceType, resourceId } = event;
+      const lockKey = JSON.stringify([application, resourceType, resourceId]);
+      await tx.select({ lock: sql`pg_advisory_xact_lock(hashtextextended(${lockKey},0))` })
+        .from(sql`(values (1)) as lock_scope(value)`);
+      const [cursor] = await tx.select({ revision: sql<string>`${cursors.revision}::text` }).from(cursors).where(and(
+        eq(cursors.application, application), eq(cursors.resourceType, resourceType), eq(cursors.resourceId, resourceId),
+      ));
+      if (BigInt(cursor?.revision ?? 0) < BigInt(event.revision)) {
+        if (event.operation === "upsert")
+          await rawUpsertDocument(application, resourceType, resourceId, event.document as DocumentInput, tx);
+        else
+          await rawDeleteDocument(application, resourceType, resourceId, tx, true);
+        await tx.insert(cursors).values({ application, resourceType, resourceId, revision: event.revision })
+          .onConflictDoUpdate({
+            target: [cursors.application, cursors.resourceType, cursors.resourceId], set: { revision: event.revision },
+          });
+      }
+      await tx.update(sync).set({ status: "completed", completedAt: sql`now()` })
+        .where(and(eq(sync.application, application), eq(sync.eventId, event.eventId)));
+      return { processed: 1 };
+    });
   } catch {
-    await client.query("ROLLBACK");
-    if (eventId)
-      await client.query(
-        `UPDATE discovery_sync_event SET attempts=attempts+1,status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'pending' END,
-      scheduled_at=now()+interval '5 minutes',error='index_failed' WHERE event_id=$1 AND application=$2 AND status='pending'`,
-        [eventId, eventApplication],
-      );
+    if (eventKey)
+      await database.update(sync).set({
+        attempts: sql`${sync.attempts}+1`,
+        status: sql`case when ${sync.attempts} >= 4 then 'failed' else 'pending' end`,
+        scheduledAt: sql`now()+interval '5 minutes'`, error: "index_failed",
+      }).where(and(eq(sync.eventId, eventKey.id), eq(sync.application, eventKey.application), eq(sync.status, "pending")));
     return { processed: 0, failed: true };
-  } finally {
-    client.release();
   }
 }
 
 export async function rawAggregateTrending() {
   // Fixed hourly publication window and per-user-per-query caps reduce trivial inflation.
-  const result =
-    await pool.query(`WITH bounds AS (SELECT date_trunc('hour',now()) AS start),
-    queries AS (SELECT i.id AS index_id,e.context->>'query' AS query,count(DISTINCT e.session_id)::int AS n
-      FROM discovery_event e JOIN search_index i ON i.application=e.application AND (e.resource_type IS NULL OR i.resource_type=e.resource_type) CROSS JOIN bounds b
-      WHERE e.type='search' AND e.occurred_at>=b.start-interval '24 hours' AND e.occurred_at<b.start
-        AND i.is_enabled AND length(e.context->>'query') BETWEEN 2 AND 120
-      GROUP BY i.id,e.context->>'query' HAVING count(DISTINCT e.session_id)>=3)
-    INSERT INTO trending_query (index_id,normalized_query,query_count,score,window_started_at,window_ended_at)
-      SELECT q.index_id,q.query,q.n,ln(1+q.n),b.start,b.start+interval '1 hour' FROM queries q CROSS JOIN bounds b
-    ON CONFLICT (index_id,normalized_query,window_started_at,window_ended_at)
-    DO UPDATE SET query_count=EXCLUDED.query_count,score=EXCLUDED.score,updated_at=now()`);
-  return { aggregated: result.rowCount ?? 0 };
+  const bounds = database.$with("bounds").as(
+    database.select({ start: sql<Date>`date_trunc('hour',now())`.as("window_start") })
+      .from(sql`(values (1)) as window_scope(value)`),
+  );
+  const phrase = sql<string>`${events.context}->>'query'`;
+  const uniqueSessions = countDistinct(events.sessionId);
+  const queries = database.$with("queries").as(
+    database.select({ indexId: indexes.id, phrase: phrase.as("phrase"), count: uniqueSessions.as("query_count") })
+      .from(events).innerJoin(indexes, and(
+        eq(indexes.application, events.application), or(isNull(events.resourceType), eq(indexes.resourceType, events.resourceType)),
+      )).crossJoin(bounds).where(and(
+        eq(events.type, "search"), gte(events.occurredAt, sql`${bounds.start}-interval '24 hours'`),
+        lt(events.occurredAt, sql`${bounds.start}`), eq(indexes.isEnabled, true), sql`length(${phrase}) between 2 and 120`,
+      )).groupBy(indexes.id, phrase).having(gte(uniqueSessions, 3)),
+  );
+  const rows = await database.with(bounds, queries).insert(trending).select(
+    database.select({
+      indexId: queries.indexId, normalizedQuery: queries.phrase, queryCount: queries.count,
+      score: sql<string>`ln(1+${queries.count})`.as("score"),
+      windowStartedAt: bounds.start, windowEndedAt: sql<Date>`${bounds.start}+interval '1 hour'`.as("window_end"),
+    }).from(queries).crossJoin(bounds),
+  ).onConflictDoUpdate({
+    target: [trending.indexId, trending.normalizedQuery, trending.windowStartedAt, trending.windowEndedAt],
+    set: { queryCount: sql`excluded.query_count`, score: sql`excluded.score`, updatedAt: sql`now()` },
+  }).returning({ id: trending.id });
+  return { aggregated: rows.length };
 }

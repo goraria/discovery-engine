@@ -1,7 +1,6 @@
 import { Hono } from "hono";
 import { actSearchChatMessages } from "@/controllers/chat";
 import {
-  actDeleteDocumentController,
   actPostEventController,
   actPutDocumentController,
   actPutSuggestionController,
@@ -31,11 +30,6 @@ discoveryRoutes.get(
 );
 discoveryRoutes.post("/social/search", requireIndexer(), actSearchSocialPosts);
 discoveryRoutes.post("/video/search", requireIndexer(), actSearchVideoContent);
-discoveryRoutes.delete(
-  "/document/:type/:id",
-  requireIndexer(),
-  actDeleteDocumentController,
-);
 discoveryRoutes.put("/document/:type/:id", requireIndexer(), actPutDocumentController);
 discoveryRoutes.put("/suggestion/:type", requireIndexer(), actPutSuggestionController);
 discoveryRoutes.post("/event", requireWriteAuth(), actPostEventController);

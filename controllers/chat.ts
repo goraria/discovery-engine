@@ -1,6 +1,6 @@
-import { readRequestBody } from "@/modules/principle/request";
+import { readRequestBody } from "@/utils/request";
 import { HTTPError } from "nitro/h3";
-import type { Event } from "@/utils/interface";
+import type { Event } from "@/modules/utils/interface";
 import { parseChatSearch } from "@/schemas/chat";
 import { rawSearchChatMessages as searchChatMessagesServices } from "@/services/chat";
 export async function actSearchChatMessages(event: Event) {

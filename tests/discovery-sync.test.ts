@@ -4,12 +4,31 @@ const state = vi.hoisted(() => ({
   release: vi.fn(),
   upsert: vi.fn(),
 }));
-vi.mock("@/database", () => ({
+vi.mock("@/database", async () => {
+  const { drizzle } = await import("drizzle-orm/node-postgres");
+  const database = drizzle.mock();
+  database._.session.prepareQuery = (query) => ({
+    execute: async () => (await state.query(query.sql, query.params)).rows,
+  }) as ReturnType<typeof database._.session.prepareQuery>;
+  database.transaction = async (run) => {
+    await state.query("BEGIN");
+    try {
+      const value = await run(database as never);
+      await state.query("COMMIT");
+      return value;
+    } catch (error) {
+      await state.query("ROLLBACK");
+      throw error;
+    }
+  };
+  return {
+    database,
   pool: {
     query: state.query,
     connect: async () => ({ query: state.query, release: state.release }),
   },
-}));
+  };
+});
 vi.mock("@/models/search-document", () => ({ rawUpsertDocument: state.upsert }));
 import { parseSyncEvents } from "@/schemas/sync";
 import {
@@ -62,10 +81,11 @@ it.each([
   expect(() => parseSyncEvents(raw)).toThrow();
 });
 it("stores the authenticated application, not a browser-provided application", async () => {
+  state.query.mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [{ id }] });
   await rawIngestDocuments(parseSyncEvents([event()]), "video");
   expect(state.query.mock.calls[1]![1][0]).toBe("video");
   expect(state.query.mock.calls[1]![0]).toContain(
-    "discovery_sync_event.document=EXCLUDED.document",
+    '"discovery_sync_event"."document" = ',
   );
   expect(state.query).toHaveBeenLastCalledWith("COMMIT");
 });
@@ -75,11 +95,11 @@ it("does not resurrect a document when an older upsert follows a newer delete", 
     .mockResolvedValueOnce({
       rows: [
         {
-          event_id: id,
+          eventId: id,
           application: "video",
-          resource_type: "video",
-          resource_id: "v1",
-          revision: "4",
+          resourceType: "video",
+          resourceId: "v1",
+          revision: 4,
           operation: "upsert",
           document: { title: "old" },
         },
@@ -89,12 +109,12 @@ it("does not resurrect a document when an older upsert follows a newer delete", 
     .mockResolvedValueOnce({ rows: [{ revision: "5" }] });
   expect(await rawSyncNextDocument()).toEqual({ processed: 1 });
   expect(state.upsert).not.toHaveBeenCalled();
-  expect(state.query.mock.calls.at(-2)![0]).toContain("status='completed'");
+  expect(state.query.mock.calls.at(-2)![1]).toContain("completed");
 });
 it("publishes trending only after a distinct-subject threshold", async () => {
   await rawAggregateTrending();
   expect(state.query.mock.calls[0]![0]).toContain(
-    "HAVING count(DISTINCT e.session_id)>=3",
+    'having count(distinct "discovery_event"."session_id") >= ',
   );
-  expect(state.query.mock.calls[0]![0]).toContain("ON CONFLICT");
+  expect(state.query.mock.calls[0]![0]).toContain("on conflict");
 });

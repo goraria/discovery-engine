@@ -1,5 +1,5 @@
-import type { Binding, ServiceAccess } from "@/utils/interface";
-import { createHonoRequestGuard } from "@/modules/principle/request-guard";
+import type { Binding, ServiceAccess } from "@/modules/utils/interface";
+import { createHonoRequestGuard } from "@gorth-com/principle/modules/http/request-guard";
 import type { MiddlewareHandler } from "hono";
 
 import {
@@ -8,8 +8,7 @@ import {
 } from "@/lib/auth/verification";
 
 export function requireAuth(access: ServiceAccess): MiddlewareHandler<Binding> {
-  return createHonoRequestGuard<Awaited<ReturnType<typeof verifyServiceRequest>>
-  >({
+  return createHonoRequestGuard<Awaited<ReturnType<typeof verifyServiceRequest>>, Binding>({
     verify: (request) => verifyServiceRequest(request, access),
     failure: serviceAuthFailure,
     assign(event, auth) {

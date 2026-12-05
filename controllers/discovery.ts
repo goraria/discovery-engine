@@ -1,5 +1,6 @@
-import type { Event } from "@/utils/interface";
-import { getQueryValues, readRequestBody } from "@/modules/principle/request";
+import type { Event } from "@/modules/utils/interface";
+import { getQueryValues } from "@gorth-com/principle/modules/http/request";
+import { readRequestBody } from "@/utils/request";
 import {
   rawRecommend,
   rawRecordEvent,
@@ -9,7 +10,6 @@ import {
   rawUpsertSuggestion,
   type DocumentInput,
 } from "@/models/search-document";
-import { applicationNamespaces, type Application } from "@/utils/constant";
 import { parseSyncEvents } from "@/schemas/sync";
 import { rawIngestDocuments as ingestDocumentsServices } from "@/models/discovery-sync-event";
 type DiscoveryContext = Event;
@@ -24,7 +24,7 @@ function error(context: DiscoveryContext, message: string) {
 }
 function readPage(context: DiscoveryContext) {
   const application = getQueryValues(context.req.raw)["application"];
-  if (!applicationNamespaces.includes(application as Application)) return null;
+  if (!application || !validType(application)) return null;
   const requestedLimit = Number(getQueryValues(context.req.raw)["limit"] ?? 20);
   const requestedOffset = Number(getQueryValues(context.req.raw)["offset"] ?? 0);
   if (
@@ -37,7 +37,7 @@ function readPage(context: DiscoveryContext) {
   const type = getQueryValues(context.req.raw)["type"]?.trim();
   if (type && !/^[a-z][a-z0-9_-]{0,63}$/.test(type)) return null;
   return {
-    application: application as Application,
+    application,
     type: type || undefined,
     limit: Math.min(requestedLimit, 50),
     offset: requestedOffset,
@@ -165,28 +165,6 @@ export async function actPutDocumentController(context: DiscoveryContext) {
       revision: body.revision,
       operation: "upsert",
       document: { ...input, title: input.title.trim() },
-    },
-  ]);
-  return context.json(
-    await ingestDocumentsServices(events, context.get("app")!),
-    {
-      status: 202,
-      headers: { "content-type": "application/json; charset=UTF-8" },
-    },
-  );
-}
-export async function actDeleteDocumentController(context: DiscoveryContext) {
-  const type = context.req.param("type")!;
-  const id = context.req.param("id")!;
-  if (!validType(type) || !id || id.length > 255)
-    return error(context, "invalid_resource");
-  const events = parseSyncEvents([
-    {
-      id: context.req.header("idempotency-key") ?? crypto.randomUUID(),
-      resourceType: type,
-      resourceId: id,
-      revision: Number(context.req.header("x-resource-revision")),
-      operation: "delete",
     },
   ]);
   return context.json(

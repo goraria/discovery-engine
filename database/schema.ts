@@ -452,3 +452,4 @@ export type UserResourceAffinity =
   typeof userResourceAffinitiesTable.$inferSelect;
 export type Recommendation = typeof recommendationsTable.$inferSelect;
 export type DiscoveryEvent = typeof discoveryEventsTable.$inferSelect;
+export { platformApplication } from "@/database/platform-application";

@@ -14,13 +14,29 @@ An optional `facet` and `value` pair filters search results. Public reads return
 only documents with `visibility=public` that have not been soft-deleted.
 
 Writes require a Bearer access token issued by Gorth SSO for this service's
-audience. The service verifies issuer, audience, OAuth client ID, the caller's
-`<application>:write` scope, and current UserInfo status before writing:
+audience. Index writes require a machine token with `<application>:discovery:write`.
 
 - `PUT /discovery/document/:type/:id` upserts a document and its facets.
-- `DELETE /discovery/document/:type/:id` soft-deletes a document.
 - `PUT /discovery/suggestion/:type` upserts a curated suggestion.
-- `POST /discovery/event` records an interaction.
+- `POST /discovery/sync` queues index events and returns `202 Accepted`.
+- `POST /discovery/event` records an interaction using the application's user write scope.
+
+Submit a delete event to `POST /discovery/sync` with `Content-Type: application/json`:
+
+```json
+[
+  {
+    "id": "313d12b9-98a1-4d74-81a9-8f3ad876a60e",
+    "resourceType": "video",
+    "resourceId": "video-id",
+    "revision": 2,
+    "operation": "delete"
+  }
+]
+```
+
+Use a revision greater than the document's previous event revision. Reuse the
+same event ID and revision when retrying the same deletion.
 
 The document body accepts `title`, `content`, `keywords`, `canonicalUrl`,
 `imageUrl`, `visibility`, `rankingWeight`, `metadata`, `facets`,

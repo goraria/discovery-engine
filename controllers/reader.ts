@@ -1,6 +1,6 @@
-import { readRequestBody } from "@/modules/principle/request";
+import { readRequestBody } from "@/utils/request";
 import { HTTPError } from "nitro/h3";
-import type { Event } from "@/utils/interface";
+import type { Event } from "@/modules/utils/interface";
 import { parseReaderSearch } from "@/schemas/reader";
 import { rawSearchReaderContent as searchReaderContentServices } from "@/services/reader";
 export async function actSearchReaderContent(e: Event) {

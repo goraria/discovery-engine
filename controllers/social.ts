@@ -1,6 +1,6 @@
-import { readRequestBody } from "@/modules/principle/request";
+import { readRequestBody } from "@/utils/request";
 import { HTTPError } from "nitro/h3";
-import type { Event } from "@/utils/interface";
+import type { Event } from "@/modules/utils/interface";
 import { parseSocialSearch } from "@/schemas/social";
 import { rawSearchSocialPosts as searchSocialPostsServices } from "@/services/social";
 export async function actSearchSocialPosts(e: Event) {

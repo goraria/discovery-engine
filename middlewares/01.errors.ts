@@ -1,5 +1,5 @@
 import { onError } from "nitro/h3";
-import { createServiceErrorHandler } from "@/modules/principle/service-errors";
+import { createServiceErrorHandler } from "@/utils/service-errors";
 
 export const handleServiceError = createServiceErrorHandler(
   "[discovery-engine-error]",

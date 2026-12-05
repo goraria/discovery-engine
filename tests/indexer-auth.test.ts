@@ -5,24 +5,20 @@ import {
   exportJWK,
   SignJWT,
 } from "@gorth-com/principle/cores/jose";
-vi.mock("@/modules/structure/sso-directory", () => ({
-  requireServiceMachineBinding: async (_service: string, _audience: string, clientId: string) => {
-    if (clientId !== "video-index-server") throw new Error("unlinked machine fixture");
+const ingest = vi.hoisted(() => vi.fn());
+vi.mock("@/models/discovery-sync-event", () => ({ rawIngestDocuments: ingest }));
+vi.mock("@/services/personalization", () => ({ rawPersonalizedRecommendations: vi.fn() }));
+vi.mock("@/lib/auth/platform-application", () => ({
+  getPlatformClient: async (clientId: string) => {
+    if (clientId === "commerce-machine") {
+      return { application: null, machineEnabled: true, userEnabled: false };
+    }
+    if (clientId === "video-index-server") {
+      return { application: "video", machineEnabled: true, userEnabled: true };
+    }
+    return undefined;
   },
-  getServiceOrigin: async (key: string) => {
-    const origins: Record<string, string> = {
-      discovery: "https://index.example",
-    };
-    if (!origins[key]) throw new Error("Unregistered fixture service");
-    return origins[key];
-  },
-  getApplicationOrigin: async (key: string) => {
-    const origins: Record<string, string> = {
-      discovery: "https://index.example",
-    };
-    if (!origins[key]) throw new Error("Unregistered fixture application");
-    return origins[key];
-  },
+  getPlatformServiceOrigin: async () => "https://index.example",
 }));
 vi.mock("@/utils/environment", () => ({
   oauthClientBindings: undefined,
@@ -31,6 +27,7 @@ vi.mock("@/utils/environment", () => ({
   nodeEnv: "production",
 }));
 import { requireIndexer } from "@/middlewares/indexer";
+import { actIngestDocuments } from "@/controllers/sync";
 
 let pair: Awaited<ReturnType<typeof generateKeyPair>>;
 let key: Awaited<ReturnType<typeof exportJWK>>;
@@ -53,7 +50,7 @@ async function token(
   const now = Math.floor(Date.now() / 1000) - age;
   return new SignJWT({
     sub: "video-index-server",
-    client_id: "video-index-server",
+    azp: "video-index-server",
     scope: "video:discovery:write",
     ...claims,
   })
@@ -82,9 +79,41 @@ it("uses Better Auth signature/audience verification for a bound machine grant",
   expect(result.status).toBe(200);
   expect(await result.json()).toEqual({ application: "video" });
 });
+
+it("requires an authorized machine token to submit a versioned delete event", async () => {
+  const router = new Hono().post("/discovery/sync", requireIndexer(), actIngestDocuments);
+  const event = {
+    id: "313d12b9-98a1-4d74-81a9-8f3ad876a60e",
+    resourceType: "video",
+    resourceId: "fixture-video",
+    revision: 2,
+    operation: "delete",
+  };
+  const submit = (headers: HeadersInit) => router.request("/discovery/sync", {
+    method: "POST",
+    headers,
+    body: JSON.stringify([event]),
+  });
+
+  expect((await submit({ "Content-Type": "application/json" })).status).toBe(401);
+  expect((await submit({
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${await token({ scope: "video:write" })}`,
+  })).status).toBe(403);
+  expect(ingest).not.toHaveBeenCalled();
+
+  ingest.mockResolvedValueOnce({ accepted: 1 });
+  const accepted = await submit({
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${await token()}`,
+  });
+  expect(accepted.status).toBe(202);
+  expect(ingest).toHaveBeenCalledOnce();
+  expect(ingest).toHaveBeenCalledWith([event], "video");
+});
 it.each([
   { sub: "user", sid: "session" },
-  { client_id: "gorth-video-streaming-platform" },
+  { azp: "gorth-video-streaming-platform" },
   { scope: "video:write" },
   { scope: "chat:discovery:write video:discovery:write" },
 ])("rejects user/public-client/wrong-scope token %o", async (claims) => {
@@ -100,15 +129,21 @@ it("rejects expired, foreign-audience and missing credentials", async () => {
   ).toBe(401);
 });
 
-it("uses the exact SSO-granted application scope with the existing client identity", async () => {
-  const result = await response(await token({ scope: "task:discovery:write" }));
+it("denies a named client trying another application's scope", async () => {
+  expect((await response(await token({ scope: "task:discovery:write" }))).status).toBe(403);
+});
+
+it("uses the exact SSO-granted application scope for a machine-only client", async () => {
+  const result = await response(await token({
+    azp: "commerce-machine", sub: "commerce-machine", scope: "task:discovery:write",
+  }));
   expect(result.status).toBe(200);
   expect(await result.json()).toEqual({ application: "task" });
 });
 it.each([
   { status: "suspended" },
   { exp: Math.floor(Date.now() / 1000) + 3600 },
-  { client_id: "" },
+  { azp: "" },
 ])(
   "rejects inactive, overlong or incomplete machine grants %j",
   async (claims) => {

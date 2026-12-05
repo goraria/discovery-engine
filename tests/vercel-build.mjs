@@ -7,10 +7,10 @@ import { readFileSync, existsSync } from "node:fs";
 Object.assign(process.env, {
   NODE_ENV: "production",
   VERCEL: "",
+  NITRO_PUBLIC_SERVICE_URL: "https://service.fixture.test",
   NITRO_PUBLIC_AUTH_URL: "https://sso.fixture.test",
   DATABASE_URL: "postgresql://fixture:fixture@127.0.0.1:1/fixture",
   CRON_SECRET: "artifact-smoke-fixture",
-  NITRO_OAUTH_CLIENT_BINDINGS: '{"replacement-fixture":"reader"}',
 });
 let upstreamRequests = 0;
 globalThis.fetch = async () => {
@@ -19,11 +19,13 @@ globalThis.fetch = async () => {
 };
 let quotaQueries = 0;
 globalThis.searchEnginePool = {
-  async query(sql, [, now, windowMs]) {
+  async query({ text, rowMode }, [, count, now, windowMs]) {
     quotaQueries++;
-    assert.match(sql, /INSERT INTO rate_limit/);
+    assert.match(text, /insert into "rate_limit"/i);
+    assert.equal(rowMode, "array");
+    assert.equal(count, 1);
     assert.equal(windowMs, 60_000);
-    return { rows: [{ count: 1, last_request: now }] };
+    return { rows: [[1, now]] };
   },
 };
 const nativeResponse = globalThis.Response;
@@ -47,6 +49,7 @@ assert.deepEqual(
   (read("config.json").crons ?? []).map((cron) => cron.schedule).sort(),
   ["0 0 * * *"],
 );
+const metadataPath = "/.well-known/oauth-protected-resource";
 const checks = [
   ["/", "GET", 200],
   ["/", "HEAD", 200],
@@ -54,6 +57,7 @@ const checks = [
   ["/health", "HEAD", 200],
   ["/health/", "GET", 404],
   ["/health/", "HEAD", 404],
+  [metadataPath, "GET", 200],
   ["/discovery/recommendation/me", "GET", 401],
   ["/artifact-missing-route", "GET", 404],
 ];
@@ -80,7 +84,16 @@ for (const [path, method, expected] of checks) {
         assert.deepEqual(payload, status);
       }
     }
+  } else if (path === metadataPath) {
+    assert.equal(upstreamRequests, upstreamBefore);
+    const metadata = await response.json();
+    assert.equal(metadata.resource, "https://service.fixture.test");
+    assert.deepEqual(metadata.authorization_servers, ["https://sso.fixture.test/auth"]);
+    assert.deepEqual(metadata.bearer_methods_supported, ["header"]);
   } else {
+    if (expected === 401 && path !== "/_vercel/cron") {
+      assert.match(response.headers.get("www-authenticate"), /resource_metadata="https:\/\/service\.fixture\.test\/\.well-known\/oauth-protected-resource"/);
+    }
     await response.arrayBuffer();
   }
 }
